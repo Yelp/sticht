@@ -257,20 +257,18 @@ def test_get_thread_link_error():
     assert sdp.get_thread_link() is None
 
 
-def test_dm_users():
+def test_send_dm():
     sdp = DummySlackDeploymentProcess()
-    sdp.dm_users({'bob': 'hi bob', 'alice': 'hi alice'})
-    calls = sdp.slack_client.api_call.call_args_list[-2:]
-    assert calls == [
-        mock.call('chat.postMessage', channel='@alice', text='hi alice'),
-        mock.call('chat.postMessage', channel='@bob', text='hi bob'),
-    ]
+    sdp.send_dm('bob', 'hi bob')
+    sdp.slack_client.api_call.assert_called_with(
+        'chat.postMessage', channel='@bob', text='hi bob',
+    )
 
 
-def test_dm_users_failure_does_not_raise(caplog):
+def test_send_dm_failure_does_not_raise(caplog):
     sdp = DummySlackDeploymentProcess()
     sdp.slack_client.api_call.return_value = {'ok': False, 'error': 'uh oh'}
-    sdp.dm_users({'alice': 'hi'})
+    sdp.send_dm('alice', 'hi')
     assert 'Could not DM alice: uh oh' in caplog.text
 
 

@@ -183,6 +183,9 @@ class SlackDeploymentProcess(DeploymentProcess, abc.ABC):
         super().__init__()
         self.human_readable_status = 'Initializing...'
         self.slack_client = self.get_slack_client()
+        self.slack_ts: Optional[str] = None
+        self.detail_slack_ts: Optional[str] = None
+        self.slack_channel_id: Optional[str] = None
         self.last_action = None
         self.summary_blocks_str = ''
         self.detail_blocks_str = ''
@@ -370,27 +373,21 @@ class SlackDeploymentProcess(DeploymentProcess, abc.ABC):
 
     def get_thread_link(self) -> Optional[str]:
         """Link to the deployment's Slack thread, or None if it can't be fetched."""
-        channel_id = getattr(self, 'slack_channel_id', None)
-        thread_ts = getattr(self, 'slack_ts', None)
-        if not channel_id or not thread_ts:
+        if not self.slack_channel_id or not self.slack_ts:
             return None
         resp = self.slack_api_call(
-            'chat.getPermalink', channel=channel_id, message_ts=thread_ts,
+            'chat.getPermalink', channel=self.slack_channel_id, message_ts=self.slack_ts,
         )
         if resp.get('ok') is not True:
             return None
         return resp.get('permalink')
 
-    def dm_users(self, messages_by_user: Dict[str, str]) -> None:
-        """Sends each user their own Slack DM. Failures are logged and never raised,
-        so a failed DM can't interrupt a deployment.
-        """
-        for username, message in sorted(messages_by_user.items()):
-            resp = self.slack_api_call(
-                'chat.postMessage', channel=f'@{username}', text=message,
-            )
-            if resp.get('ok') is not True:
-                log.warning(f"Could not DM {username}: {resp.get('error')}")
+    def send_dm(self, username: str, message: str) -> None:
+        resp = self.slack_api_call(
+            'chat.postMessage', channel=f'@{username}', text=message,
+        )
+        if resp.get('ok') is not True:
+            log.warning(f"Could not DM {username}: {resp.get('error')}")
 
     def send_initial_slack_message(self):
         if self.slack_client is None:
