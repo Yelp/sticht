@@ -17,7 +17,6 @@ import json
 import logging
 import socket
 import traceback
-from typing import Dict
 from typing import List
 from typing import Optional
 
