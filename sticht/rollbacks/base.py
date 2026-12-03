@@ -1,9 +1,13 @@
 import abc
+import asyncio
+from typing import Collection
 from typing import Dict
 from typing import FrozenSet
+from typing import Iterator
 from typing import List
 from typing import Optional
 
+from sticht.alertmanager import DEFAULT_ALERTMANAGER_TIMEOUT_S
 from sticht.rollbacks.slo import SLOWatcher
 from sticht.rollbacks.slo import watch_slos_for_service
 from sticht.rollbacks.sources.alertmanager import _DEFAULT_CHECK_INTERVAL_S
@@ -11,6 +15,13 @@ from sticht.rollbacks.sources.alertmanager import AlertManagerWatcher
 from sticht.rollbacks.sources.alertmanager import watch_alertmanager_alerts
 from sticht.slack import Emoji
 from sticht.slack import SlackDeploymentProcess
+from sticht.state_machine import TransitionDefinition
+
+# A gate we hold a deploy in while there are alerts firing from before it started
+NO_PREEXISTING_ALERTS_STATE = 'no_preexisting_alerts'
+# How long it will wait for the AlertManager poll before giving up and deploying without a gate
+# TODO: Expand on this in the future to cover SLO rollbacks
+ALERT_GATE_FIRST_POLL_TIMEOUT_S = DEFAULT_ALERTMANAGER_TIMEOUT_S
 
 
 class RollbackSlackDeploymentProcess(SlackDeploymentProcess, abc.ABC):
@@ -154,6 +165,74 @@ class RollbackSlackDeploymentProcess(SlackDeploymentProcess, abc.ABC):
         Defaults to disabled: subclasses must override this to opt in."""
         return False
 
+    def preexisting_alert_gate_enabled(self) -> bool:
+        """Whether to hold the deploy until alerts that predate it resolve (or a human clicks proceed).
+
+        Defaults to disabled: subclasses must override this to opt in."""
+        return False
+
+    def preexisting_alert_gate_release_state(self) -> str:
+        """The state to deploy from once the gate is released (e.g., PaaSTA's start_deploy).
+
+        Subclasses that enable the gate must override this."""
+        raise NotImplementedError()
+
+    def base_states(self) -> Collection['str']:
+        states = super().base_states()
+        return [*states, NO_PREEXISTING_ALERTS_STATE] if self.preexisting_alert_gate_enabled() else states
+
+    def base_transitions(self) -> Iterator[TransitionDefinition]:
+        yield from super().base_transitions()
+        if not self.preexisting_alert_gate_enabled():
+            return
+
+        # initial transition
+        yield {
+            'source': self.start_state(),
+            'dest': NO_PREEXISTING_ALERTS_STATE,
+            'trigger': 'preexisting_alert_gate_entered',
+            'before': self._on_preexisting_alert_gate_entered,
+        }
+
+        # resolve/bypass transitions
+        for trigger in ('preexisting_alerts_cleared', 'proceed_button_clicked'):
+            yield {
+                'source': NO_PREEXISTING_ALERTS_STATE,
+                'dest': self.preexisting_alert_gate_release_state(),
+                'trigger': trigger,
+            }
+
+        # outside of the gate, there's nothing to do. This must stay after the gate's transitions above: the first
+        # matching transition wins, so listing it earlier would stop the gate from ever releasing.
+        yield {'source': '*', 'dest': None, 'trigger': 'preexisting_alerts_cleared'}
+
+    async def preflight_checks(self) -> bool:
+        if await super().preflight_checks():
+            return True
+
+        watcher = self.alertmanager_watcher
+        if not self.preexisting_alert_gate_enabled() or watcher is None:
+            return False
+
+        # If the first poll fails or is slow, we deploy without a gate (like before)
+        preexisting_alerts_checked = await asyncio.get_event_loop().run_in_executor(
+            None, watcher.preexisting_alerts_checked.wait, ALERT_GATE_FIRST_POLL_TIMEOUT_S,
+        )
+        if preexisting_alerts_checked and watcher.has_preexisting_alerts:
+            self.trigger('preexisting_alert_gate_entered')
+            return True
+        return False
+
+    def _on_preexisting_alert_gate_entered(self) -> None:
+        self.update_slack_thread(
+            'Alerts are currently firing and auto-rollbacks will not protect this deploy until they resolve - '
+            'continue deploying anyway?',
+            color='danger',
+        )
+
+    def preexisting_alerts_cleared_callback(self) -> None:
+        self.trigger('preexisting_alerts_cleared')
+
     def start_alertmanager_watcher_threads(
         self,
         alertmanager_url: str,
@@ -168,6 +247,7 @@ class RollbackSlackDeploymentProcess(SlackDeploymentProcess, abc.ABC):
             all_alert_callback=self.all_alertmanager_callback,
             extra_monitoring_labels=extra_monitoring_labels,
             check_interval_s=check_interval_s,
+            preexisting_alerts_cleared_callback=self.preexisting_alerts_cleared_callback,
         )
 
     def any_slo_failing(self) -> bool:
@@ -228,9 +308,14 @@ class RollbackSlackDeploymentProcess(SlackDeploymentProcess, abc.ABC):
                 for alert_name in sorted(all_active):
                     components.append(f'{alert_name}\n')
             if preexisting:
+                consequence = (
+                    'and this deploy is waiting on them'
+                    if self.state == NO_PREEXISTING_ALERTS_STATE
+                    else 'and will be ignored'
+                )
                 components.extend([
                     Emoji(':grimacing:'),
-                    f'{len(preexisting)} AlertManager alert(s) were firing before deploy, and will be ignored:\n',
+                    f'{len(preexisting)} AlertManager alert(s) were firing before deploy, {consequence}:\n',
                 ])
                 for alert_name in sorted(preexisting):
                     components.append(f'{alert_name}\n')

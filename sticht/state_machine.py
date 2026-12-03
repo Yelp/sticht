@@ -40,7 +40,8 @@ class TransitionDefinitionBase(TypedDict):
 
     trigger: str
     source: Union[str, List[str], Tuple[str, ...]]
-    dest: Union[str, List[str], Tuple[str, ...]]
+    # None keeps the machine in its current state
+    dest: Optional[Union[str, List[str], Tuple[str, ...]]]
 
 
 class TransitionDefinition(TransitionDefinitionBase, total=False):
@@ -109,8 +110,8 @@ class DeploymentProcess(abc.ABC):
 
         self.machine = transitions.extensions.LockedMachine(
             model=self,
-            states=list(self.states()),
-            transitions=list(self.valid_transitions()),
+            states=list(self.states()) + list(self.base_states()),
+            transitions=list(self.valid_transitions()) + list(self.base_transitions()),
             initial=self.start_state(),
             after_state_change=self.after_state_change,
             before_state_change=self.before_state_change,
@@ -154,8 +155,25 @@ class DeploymentProcess(abc.ABC):
     def run(self):
         return self.event_loop.run_until_complete(self.run_async())
 
+    def base_states(self) -> Collection['str']:
+        """States that a base class adds on top of states()."""
+        return []
+
+    def base_transitions(self) -> Iterator[TransitionDefinition]:
+        """Transitions that a base class adds on top of valid_transitions()."""
+        return iter(())
+
+    async def preflight_checks(self) -> bool:
+        """Runs before the start transition: a base class can use this to hold the deploy back.
+
+        Returns whether it held the deploy back (e.g., at a gate), in which case something else will release it
+        later and we must not trigger the start transition here."""
+        return False
+
     async def run_async(self) -> int:
-        self.trigger(self.start_transition())
+        held = await self.preflight_checks()
+        if not held:
+            self.trigger(self.start_transition())
         await asyncio.wait_for(self.finished_event.wait(), timeout=self.run_timeout)
         return self.status_code_by_state().get(self.state, 3)
 
