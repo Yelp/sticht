@@ -106,7 +106,7 @@ class AlertManagerWatcher:
         self.all_alert_callback = all_alert_callback
         # Called when the last pre-existing alert resolves
         self.preexisting_alerts_cleared_callback = preexisting_alerts_cleared_callback
-        # Set once the first poll has finished and pre-existing alerts have been checked, even if the poll failed
+        # Set once a poll has finished, whether or not it worked
         self.preexisting_alerts_checked = threading.Event()
         self._client = AlertmanagerClient(alertmanager_url)
 
@@ -140,10 +140,11 @@ class AlertManagerWatcher:
                 # a partial result would make any alerts from the failed filter group(s) look resolved, so
                 # we'd rather keep our current state and try again next poll
                 log.warning(f'Skipping AlertManager poll result due to {api_errors} failed filter group(s)')
-                # Nothing to wait for: a deploy waiting on the first poll shouldn't be held up by a failure
-                self.preexisting_alerts_checked.set()
             else:
                 self.process_result(all_alerts)
+
+            # A finished poll is all a waiting deploy needs, whether or not it worked
+            self.preexisting_alerts_checked.set()
 
             metrics.create_counter(
                 f'{METRICS_INTERFACE_BASE_NAME}.alertmanager_api_errors',
@@ -209,7 +210,6 @@ class AlertManagerWatcher:
         previous_alerts = self.active_alerts
         self.active_dry_run_alerts = dry_run_alerts_seen
         self.active_alerts = alerts_seen
-        self.preexisting_alerts_checked.set()
 
         if had_preexisting_alerts and not self.has_preexisting_alerts and self.preexisting_alerts_cleared_callback:
             self.preexisting_alerts_cleared_callback()

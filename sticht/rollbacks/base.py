@@ -209,18 +209,18 @@ class RollbackSlackDeploymentProcess(SlackDeploymentProcess, abc.ABC):
     async def preflight_checks(self) -> bool:
         if await super().preflight_checks():
             return True
-            
+
         watcher = self.alertmanager_watcher
         if not self.preexisting_alert_gate_enabled() or watcher is None:
             return False
-            
+
         # If the first poll fails or is slow, we deploy without a gate (like before)
         preexisting_alerts_checked = await asyncio.get_event_loop().run_in_executor(
             None, watcher.preexisting_alerts_checked.wait, ALERT_GATE_FIRST_POLL_TIMEOUT_S,
         )
         if preexisting_alerts_checked and watcher.has_preexisting_alerts:
             self.trigger('preexisting_alert_gate_entered')
-            return True      
+            return True
         return False
 
     def _on_preexisting_alert_gate_entered(self) -> None:

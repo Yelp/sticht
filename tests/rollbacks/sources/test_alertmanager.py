@@ -275,9 +275,10 @@ def test_process_result_preexisting_alert_briefly_missing_stays_preexisting():
 
 def test_preexisting_alerts_checked_is_set_by_a_processed_poll():
     watcher = _make_watcher()
+    watcher._client.fetch_alerts.return_value = []
     assert not watcher.preexisting_alerts_checked.is_set()
 
-    watcher.process_result([])
+    watcher.query()
 
     assert watcher.preexisting_alerts_checked.is_set()
 
