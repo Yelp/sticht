@@ -3,7 +3,6 @@ import threading
 import time
 from datetime import datetime
 from datetime import timezone
-from typing import Callable
 from typing import Dict
 from typing import List
 from typing import NamedTuple
@@ -48,6 +47,10 @@ class AllAlertCallback(Protocol):
     def __call__(self, *, failing: bool) -> None: ...
 
 
+class PreexistingAlertsClearedCallback(Protocol):
+    def __call__(self) -> None: ...
+
+
 class AlertManagerWatcher:
     """Polls AlertManager for firing alerts, ignoring those that predate the deploy.
 
@@ -84,7 +87,7 @@ class AlertManagerWatcher:
         # that we'll want to add here later (see MISSED_POLLS_BEFORE_RESOLVED)
         check_interval_s: int = _DEFAULT_CHECK_INTERVAL_S,
         deploy_start_time: Optional[float] = None,
-        preexisting_alerts_cleared_callback: Optional[Callable[[], None]] = None,
+        preexisting_alerts_cleared_callback: Optional[PreexistingAlertsClearedCallback] = None,
     ) -> None:
         self.filters = filters
         self.check_interval_s = check_interval_s
@@ -97,16 +100,14 @@ class AlertManagerWatcher:
         self.firing_alerts: Dict[str, FiringAlert] = {}
         # fingerprint -> alertname
         self.preexisting_alerts: Dict[str, str] = {}
-        # Dry-run alerts can't trigger a rollback, so pre-existing ones don't hold a deploy back
-        self.preexisting_dry_run_fingerprints: Set[str] = set()
         # number of consecutive polls that a tracked alert has been missing for
         self.missed_polls: Dict[str, int] = {}
         self.individual_alert_callback = individual_alert_callback
         self.all_alert_callback = all_alert_callback
         # Called when the last pre-existing alert resolves
         self.preexisting_alerts_cleared_callback = preexisting_alerts_cleared_callback
-        # Set once the first poll has finished, even if it failed
-        self.first_poll_done = threading.Event()
+        # Set once the first poll has finished and pre-existing alerts have been checked, even if the poll failed
+        self.preexisting_alerts_checked = threading.Event()
         self._client = AlertmanagerClient(alertmanager_url)
 
     @property
@@ -115,8 +116,8 @@ class AlertManagerWatcher:
 
     @property
     def has_preexisting_alerts(self) -> bool:
-        """Whether any pre-existing alert could have triggered a rollback (i.e., isn't dry-run)."""
-        return any(f not in self.preexisting_dry_run_fingerprints for f in self.preexisting_alerts)
+        """Whether any alert was already firing before the deploy started."""
+        return bool(self.preexisting_alerts)
 
     def query(self) -> None:
         with metrics.create_timer(
@@ -140,7 +141,7 @@ class AlertManagerWatcher:
                 # we'd rather keep our current state and try again next poll
                 log.warning(f'Skipping AlertManager poll result due to {api_errors} failed filter group(s)')
                 # Nothing to wait for: a deploy waiting on the first poll shouldn't be held up by a failure
-                self.first_poll_done.set()
+                self.preexisting_alerts_checked.set()
             else:
                 self.process_result(all_alerts)
 
@@ -179,9 +180,10 @@ class AlertManagerWatcher:
                 )
 
             if starts_at < self.deploy_start_time:
-                self.preexisting_alerts[fingerprint] = alert['labels']['alertname']
-                if alert['labels'].get(_DRY_RUN_LABEL) == 'true':
-                    self.preexisting_dry_run_fingerprints.add(fingerprint)
+                # dry-run alerts can't trigger a rollback, so pre-existing ones don't hold a deploy back (and we
+                # don't track them)
+                if alert['labels'].get(_DRY_RUN_LABEL) != 'true':
+                    self.preexisting_alerts[fingerprint] = alert['labels']['alertname']
                 continue
 
             self.firing_alerts[fingerprint] = FiringAlert(
@@ -196,7 +198,6 @@ class AlertManagerWatcher:
                 # (even if it was originally pre-existing)
                 del self.missed_polls[fingerprint]
                 self.preexisting_alerts.pop(fingerprint, None)
-                self.preexisting_dry_run_fingerprints.discard(fingerprint)
                 self.firing_alerts.pop(fingerprint, None)
 
         alerts_seen = {a.alertname for a in self.firing_alerts.values() if not a.dry_run}
@@ -208,7 +209,7 @@ class AlertManagerWatcher:
         previous_alerts = self.active_alerts
         self.active_dry_run_alerts = dry_run_alerts_seen
         self.active_alerts = alerts_seen
-        self.first_poll_done.set()
+        self.preexisting_alerts_checked.set()
 
         if had_preexisting_alerts and not self.has_preexisting_alerts and self.preexisting_alerts_cleared_callback:
             self.preexisting_alerts_cleared_callback()
@@ -246,7 +247,7 @@ def watch_alertmanager_alerts(
     all_alert_callback: AllAlertCallback,
     extra_monitoring_labels: Optional[Dict[str, str]] = None,
     check_interval_s: int = _DEFAULT_CHECK_INTERVAL_S,
-    preexisting_alerts_cleared_callback: Optional[Callable[[], None]] = None,
+    preexisting_alerts_cleared_callback: Optional[PreexistingAlertsClearedCallback] = None,
 ) -> Tuple[threading.Thread, AlertManagerWatcher]:
     watcher = AlertManagerWatcher(
         alertmanager_url=alertmanager_url,
