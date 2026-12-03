@@ -242,6 +242,36 @@ def test_slack_api_call_error():
     assert resp['error'] == 'ValueError: error msg'
 
 
+def test_get_thread_link():
+    sdp = DummySlackDeploymentProcess()
+    sdp.slack_client.api_call.return_value = {'ok': True, 'permalink': 'https://x/p1'}
+    assert sdp.get_thread_link() == 'https://x/p1'
+    sdp.slack_client.api_call.assert_called_with(
+        'chat.getPermalink', channel='test', message_ts=10,
+    )
+
+
+def test_get_thread_link_error():
+    sdp = DummySlackDeploymentProcess()
+    sdp.slack_client.api_call.return_value = {'ok': False, 'error': 'uh oh'}
+    assert sdp.get_thread_link() is None
+
+
+def test_send_dm():
+    sdp = DummySlackDeploymentProcess()
+    sdp.send_dm('bob', 'hi bob')
+    sdp.slack_client.api_call.assert_called_with(
+        'chat.postMessage', channel='@bob', text='hi bob',
+    )
+
+
+def test_send_dm_failure_does_not_raise(caplog):
+    sdp = DummySlackDeploymentProcess()
+    sdp.slack_client.api_call.return_value = {'ok': False, 'error': 'uh oh'}
+    sdp.send_dm('alice', 'hi')
+    assert 'Could not DM alice: uh oh' in caplog.text
+
+
 def test_truncate_blocks_text():
     blocks = [{'type': 'section', 'text': {'type': 'mrkdwn', 'text': 'A' * 5000}}]
     truncated = slack.truncate_blocks_text(blocks)
