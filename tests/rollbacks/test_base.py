@@ -181,7 +181,7 @@ def test_alert_gate_holds_deploy_while_preexisting_alerts_fire():
 
     _run_start(process)
 
-    assert process.state == 'no_preexisting_alerts'
+    assert process.state == 'awaiting_preexisting_alerts_to_clear'
 
 
 def test_alert_gate_releases_when_alerts_clear():
@@ -210,13 +210,13 @@ def test_alert_gate_releases_straight_into_the_release_state():
     process.preexisting_alerts_cleared_callback()
 
     # it doesn't go back through the start state
-    assert process.visited_states == ['no_preexisting_alerts', 'deploying']
+    assert process.visited_states == ['awaiting_preexisting_alerts_to_clear', 'deploying']
 
 
 def test_alert_gate_adds_no_state_when_disabled():
     process = _make_gated_process(enabled=False)
 
-    assert 'no_preexisting_alerts' not in process.machine.states
+    assert 'awaiting_preexisting_alerts_to_clear' not in process.machine.states
     assert 'proceed' not in process.get_available_buttons()
 
 

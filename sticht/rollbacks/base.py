@@ -18,7 +18,7 @@ from sticht.slack import SlackDeploymentProcess
 from sticht.state_machine import TransitionDefinition
 
 # A gate we hold a deploy in while there are alerts firing from before it started
-NO_PREEXISTING_ALERTS_STATE = 'no_preexisting_alerts'
+AWAITING_PREEXISTING_ALERTS_TO_CLEAR_STATE = 'awaiting_preexisting_alerts_to_clear'
 # How long it will wait for the AlertManager poll before giving up and deploying without a gate
 # TODO: Expand on this in the future to cover SLO rollbacks
 ALERT_GATE_FIRST_POLL_TIMEOUT_S = DEFAULT_ALERTMANAGER_TIMEOUT_S
@@ -179,7 +179,11 @@ class RollbackSlackDeploymentProcess(SlackDeploymentProcess, abc.ABC):
 
     def base_states(self) -> Collection['str']:
         states = super().base_states()
-        return [*states, NO_PREEXISTING_ALERTS_STATE] if self.preexisting_alert_gate_enabled() else states
+        return (
+            [*states, AWAITING_PREEXISTING_ALERTS_TO_CLEAR_STATE]
+            if self.preexisting_alert_gate_enabled()
+            else states
+        )
 
     def base_transitions(self) -> Iterator[TransitionDefinition]:
         yield from super().base_transitions()
@@ -189,7 +193,7 @@ class RollbackSlackDeploymentProcess(SlackDeploymentProcess, abc.ABC):
         # initial transition
         yield {
             'source': self.start_state(),
-            'dest': NO_PREEXISTING_ALERTS_STATE,
+            'dest': AWAITING_PREEXISTING_ALERTS_TO_CLEAR_STATE,
             'trigger': 'preexisting_alert_gate_entered',
             'before': self._on_preexisting_alert_gate_entered,
         }
@@ -197,7 +201,7 @@ class RollbackSlackDeploymentProcess(SlackDeploymentProcess, abc.ABC):
         # resolve/bypass transitions
         for trigger in ('preexisting_alerts_cleared', 'proceed_button_clicked'):
             yield {
-                'source': NO_PREEXISTING_ALERTS_STATE,
+                'source': AWAITING_PREEXISTING_ALERTS_TO_CLEAR_STATE,
                 'dest': self.preexisting_alert_gate_release_state(),
                 'trigger': trigger,
             }
@@ -310,7 +314,7 @@ class RollbackSlackDeploymentProcess(SlackDeploymentProcess, abc.ABC):
             if preexisting:
                 consequence = (
                     'and this deploy is waiting on them'
-                    if self.state == NO_PREEXISTING_ALERTS_STATE
+                    if self.state == AWAITING_PREEXISTING_ALERTS_TO_CLEAR_STATE
                     else 'and will be ignored'
                 )
                 components.extend([
