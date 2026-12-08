@@ -191,8 +191,11 @@ class SlackDeploymentProcess(DeploymentProcess, abc.ABC):
         self.slack_channel = self.get_slack_channel()
         self.send_initial_slack_message()
 
-        asyncio.ensure_future(self.listen_for_slack_events(), loop=self.event_loop)
-        asyncio.ensure_future(self.periodically_update_slack(), loop=self.event_loop)
+        # The event loop only holds weak references to tasks, so keep them or they can be garbage collected mid-wait
+        self.background_tasks = [
+            asyncio.ensure_future(self.listen_for_slack_events(), loop=self.event_loop),
+            asyncio.ensure_future(self.periodically_update_slack(), loop=self.event_loop),
+        ]
 
     @abc.abstractmethod
     def get_slack_client(self) -> SlackClient:
@@ -507,11 +510,11 @@ class SlackDeploymentProcess(DeploymentProcess, abc.ABC):
                     log.debug(f'event: {event!r}')
         except Exception:
             log_error(
-                '\n'.join(
+                '\n'.join([
                     'Uncaught error in listen_for_slack_events:',
                     traceback.format_exc(),
                     'Restarting event listener.',
-                ),
+                ]),
             )
             await self.listen_for_slack_events()
 
