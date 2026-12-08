@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import gc
+import json
 from unittest import mock
 
 from slackclient import SlackClient
@@ -330,3 +332,80 @@ def test_timers_are_tracked_per_trigger():
 
     assert mock_trigger.call_args_list == [mock.call('auto_certify')]
     assert not sdp.is_timer_running()
+
+
+def _proceed_button_press(thread_ts):
+    return {
+        'type': 'block_actions',
+        'user': {'id': 'XXXXXXXXX', 'username': 'XXX'},
+        'response_url': 'https://hooks.slack.com/actions/XXXXXXXXX',
+        'actions': [{'value': 'proceed'}],
+        'container': {'thread_ts': thread_ts},
+        'channel': {'name': 'test'},
+    }
+
+
+async def _wait_for_calls(mock_to_wait_for):
+    while not mock_to_wait_for.call_args_list:
+        await asyncio.sleep(0.01)
+
+
+def test_listener_is_not_garbage_collected_while_waiting_for_a_click():
+    loop = asyncio.get_event_loop()
+    click = asyncio.Event()
+
+    async def serve_click(reader, writer):
+        await click.wait()
+        writer.write((json.dumps(_proceed_button_press(thread_ts=10)) + '\n').encode('utf-8'))
+        await writer.drain()
+
+    server = loop.run_until_complete(asyncio.start_server(serve_click, '127.0.0.1', 0))
+    port = server.sockets[0].getsockname()[1]
+
+    # like the real get_slack_events, the stream's reader is only referenced from inside the generator
+    async def fake_get_slack_events():
+        reader, _ = await asyncio.open_connection('127.0.0.1', port)
+        while True:
+            yield json.loads(await reader.readline())
+
+    with mock.patch.object(slack, 'get_slack_events', new=fake_get_slack_events):
+        sdp = DummySlackDeploymentProcess()
+        try:
+            with mock.patch.object(sdp, 'update_slack_thread', autospec=True), \
+                    mock.patch.object(sdp, 'trigger', autospec=True) as mock_trigger:
+                # let the listener connect and start waiting, then collect garbage like Python eventually does
+                loop.run_until_complete(asyncio.sleep(0.1))
+                gc.collect()
+                click.set()
+                loop.run_until_complete(asyncio.wait_for(_wait_for_calls(mock_trigger), timeout=1))
+        finally:
+            for task in sdp.background_tasks:
+                task.cancel()
+            server.close()
+
+    assert mock_trigger.call_args_list == [mock.call('proceed_button_clicked')]
+
+
+def test_listener_restarts_after_an_error(caplog):
+    attempts = []
+
+    async def fake_get_slack_events():
+        attempts.append(None)
+        if len(attempts) == 1:
+            raise ConnectionResetError('Connection reset by peer')
+        yield _proceed_button_press(thread_ts=10)
+
+    with mock.patch.object(slack, 'get_slack_events', new=fake_get_slack_events):
+        sdp = DummySlackDeploymentProcess()
+        try:
+            with mock.patch.object(sdp, 'update_slack_thread', autospec=True), \
+                    mock.patch.object(sdp, 'trigger', autospec=True) as mock_trigger:
+                sdp.event_loop.run_until_complete(asyncio.wait_for(_wait_for_calls(mock_trigger), timeout=1))
+        finally:
+            for task in sdp.background_tasks:
+                task.cancel()
+
+    # the error is logged, and the listener carries on with the next stream
+    assert 'Uncaught error in listen_for_slack_events' in caplog.text
+    assert 'ConnectionResetError' in caplog.text
+    assert mock_trigger.call_args_list == [mock.call('proceed_button_clicked')]
