@@ -135,15 +135,18 @@ class GatedDeployProcess(DummyRollbackSlackDeploymentProcess):
     def preexisting_alert_gate_release_state(self):
         return 'deploying'
 
+    def preexisting_alert_gate_timeout_state(self):
+        return 'cancelled'
+
     def after_state_change(self):
         self.visited_states.append(self.state)
         super().after_state_change()
 
     def status_code_by_state(self):
-        return {'done': 0}
+        return {'done': 0, 'cancelled': 1}
 
     def states(self):
-        return ['_begin', 'deploying', 'done']
+        return ['_begin', 'deploying', 'done', 'cancelled']
 
     def valid_transitions(self):
         yield {'source': '_begin', 'dest': 'deploying', 'trigger': 'start_deploy'}
