@@ -179,11 +179,11 @@ class RollbackSlackDeploymentProcess(SlackDeploymentProcess, abc.ABC):
         Subclasses that enable the gate must override this."""
         raise NotImplementedError()
 
-    def preexisting_alert_gate_timeout_state(self) -> str:
+    def preexisting_alert_gate_timeout_state(self) -> Optional[str]:
         """The state to cancel the deploy in if it waits at the gate for too long (e.g., PaaSTA's deploy_cancelled).
 
-        Subclasses that enable the gate must override this."""
-        raise NotImplementedError()
+        Defaults to no timeout (the deploy waits until it is released): subclasses must override this to opt in."""
+        return None
 
     def base_states(self) -> Collection['str']:
         states = super().base_states()
@@ -216,11 +216,13 @@ class RollbackSlackDeploymentProcess(SlackDeploymentProcess, abc.ABC):
             }
 
         # timeout transition
-        yield {
-            'source': AWAITING_PREEXISTING_ALERTS_TO_CLEAR_STATE,
-            'dest': self.preexisting_alert_gate_timeout_state(),
-            'trigger': 'preexisting_alert_gate_timed_out',
-        }
+        timeout_state = self.preexisting_alert_gate_timeout_state()
+        if timeout_state is not None:
+            yield {
+                'source': AWAITING_PREEXISTING_ALERTS_TO_CLEAR_STATE,
+                'dest': timeout_state,
+                'trigger': 'preexisting_alert_gate_timed_out',
+            }
 
         # outside of the gate, there's nothing to do. This must stay after the gate's transitions above: the first
         # matching transition wins, so listing it earlier would stop the gate from ever releasing.
@@ -250,13 +252,14 @@ class RollbackSlackDeploymentProcess(SlackDeploymentProcess, abc.ABC):
             'continue deploying anyway?',
             color='danger',
         )
-        self.start_timer(
-            timeout=ALERT_GATE_TIMEOUT_S,
-            trigger='preexisting_alert_gate_timed_out',
-            message_verb='cancel the deploy',
-            extra_text='Nothing has been deployed yet.',
-            reason='alerts are still firing',
-        )
+        if self.preexisting_alert_gate_timeout_state() is not None:
+            self.start_timer(
+                timeout=ALERT_GATE_TIMEOUT_S,
+                trigger='preexisting_alert_gate_timed_out',
+                message_verb='cancel the deploy',
+                extra_text='Nothing has been deployed yet.',
+                reason='alerts are still firing',
+            )
 
     def _on_preexisting_alert_gate_released(self) -> None:
         self.cancel_timer(trigger='preexisting_alert_gate_timed_out', quiet=True)

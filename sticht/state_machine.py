@@ -48,6 +48,7 @@ class TransitionDefinition(TransitionDefinitionBase, total=False):
     unless: List[Union[str, Callable]]
     conditions: List[Union[str, Callable]]
     before: Callable
+    after: Callable
 
 
 class Timer:
