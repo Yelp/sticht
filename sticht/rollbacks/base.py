@@ -22,6 +22,8 @@ AWAITING_PREEXISTING_ALERTS_TO_CLEAR_STATE = 'awaiting_preexisting_alerts_to_cle
 # How long it will wait for the AlertManager poll before giving up and deploying without a gate
 # TODO: Expand on this in the future to cover SLO rollbacks
 ALERT_GATE_FIRST_POLL_TIMEOUT_S = DEFAULT_ALERTMANAGER_TIMEOUT_S
+# How long a deploy waits at the gate before we cancel it (15 minutes)
+ALERT_GATE_TIMEOUT_S = 900
 
 
 class RollbackSlackDeploymentProcess(SlackDeploymentProcess, abc.ABC):
@@ -177,6 +179,12 @@ class RollbackSlackDeploymentProcess(SlackDeploymentProcess, abc.ABC):
         Subclasses that enable the gate must override this."""
         raise NotImplementedError()
 
+    def preexisting_alert_gate_timeout_state(self) -> str:
+        """The state to cancel the deploy in if it waits at the gate for too long (e.g., PaaSTA's deploy_cancelled).
+
+        Subclasses that enable the gate must override this."""
+        raise NotImplementedError()
+
     def base_states(self) -> Collection['str']:
         states = super().base_states()
         return (
@@ -204,11 +212,20 @@ class RollbackSlackDeploymentProcess(SlackDeploymentProcess, abc.ABC):
                 'source': AWAITING_PREEXISTING_ALERTS_TO_CLEAR_STATE,
                 'dest': self.preexisting_alert_gate_release_state(),
                 'trigger': trigger,
+                'after': self._on_preexisting_alert_gate_released,
             }
+
+        # timeout transition
+        yield {
+            'source': AWAITING_PREEXISTING_ALERTS_TO_CLEAR_STATE,
+            'dest': self.preexisting_alert_gate_timeout_state(),
+            'trigger': 'preexisting_alert_gate_timed_out',
+        }
 
         # outside of the gate, there's nothing to do. This must stay after the gate's transitions above: the first
         # matching transition wins, so listing it earlier would stop the gate from ever releasing.
         yield {'source': '*', 'dest': None, 'trigger': 'preexisting_alerts_cleared'}
+        yield {'source': '*', 'dest': None, 'trigger': 'preexisting_alert_gate_timed_out'}
 
     async def preflight_checks(self) -> bool:
         if await super().preflight_checks():
@@ -233,6 +250,16 @@ class RollbackSlackDeploymentProcess(SlackDeploymentProcess, abc.ABC):
             'continue deploying anyway?',
             color='danger',
         )
+        self.start_timer(
+            timeout=ALERT_GATE_TIMEOUT_S,
+            trigger='preexisting_alert_gate_timed_out',
+            message_verb='cancel the deploy',
+            extra_text='Nothing has been deployed yet.',
+            reason='alerts are still firing',
+        )
+
+    def _on_preexisting_alert_gate_released(self) -> None:
+        self.cancel_timer(trigger='preexisting_alert_gate_timed_out', quiet=True)
 
     def preexisting_alerts_cleared_callback(self) -> None:
         self.trigger('preexisting_alerts_cleared')
