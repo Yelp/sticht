@@ -140,6 +140,8 @@ class RollbackSlackDeploymentProcess(SlackDeploymentProcess, abc.ABC):
             return ''
 
     def start_slo_watcher_threads(self, service: str, soa_dir: str) -> None:
+        if self.slo_watchers is not None:
+            return
         _, self.slo_watchers = watch_slos_for_service(
             service=service,
             individual_slo_callback=self.individual_slo_callback,
