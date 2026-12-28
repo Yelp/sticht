@@ -272,6 +272,59 @@ def test_send_dm_failure_does_not_raise(caplog):
     assert 'Could not DM alice: uh oh' in caplog.text
 
 
+def make_mention_process(members_responses):
+    """A process whose fake Slack knows alice (U1) and bob (U2); carol has no Slack account."""
+    sdp = DummySlackDeploymentProcess()
+    sdp.slack_user_email_domain = 'example.com'
+    user_ids = {'alice@example.com': 'U1', 'bob@example.com': 'U2'}
+    members_responses = iter(members_responses)
+
+    def api_call(method, **kwargs):
+        if method == 'users.lookupByEmail':
+            if kwargs['email'] in user_ids:
+                return {'ok': True, 'user': {'id': user_ids[kwargs['email']]}}
+            return {'ok': False, 'error': 'users_not_found'}
+        if method == 'conversations.members':
+            return next(members_responses)
+        return {'ok': True}
+
+    sdp.slack_client.api_call.side_effect = api_call
+    return sdp
+
+
+def get_posts(sdp):
+    """(thread messages, DM'd channels) posted by sdp, ignoring the initial deployment messages."""
+    posts = [c.kwargs for c in sdp.slack_client.api_call.call_args_list if c.args == ('chat.postMessage',)]
+    thread_messages = [p['text'] for p in posts if 'thread_ts' in p and 'text' in p]
+    dm_channels = [p['channel'] for p in posts if p['channel'].startswith('@')]
+    return thread_messages, dm_channels
+
+
+def test_mention_users_and_dm_non_members():
+    sdp = make_mention_process([
+        {'ok': True, 'members': ['U9'], 'response_metadata': {'next_cursor': 'page2'}},
+        {'ok': True, 'members': ['U1'], 'response_metadata': {'next_cursor': ''}},
+    ])
+
+    sdp.mention_users_and_dm_non_members(['carol', 'bob', 'alice', 'alice'], 'rolling back', 'dm: rolling back')
+
+    thread_messages, dm_channels = get_posts(sdp)
+    # everyone is mentioned once (carol by name, since she has no Slack ID)
+    assert thread_messages == ['<@U1>, <@U2>, carol: rolling back']
+    # alice is in the channel (found on the second page of members), so only bob and carol are DM'd
+    assert dm_channels == ['@bob', '@carol']
+
+
+def test_mention_users_and_dm_non_members_dms_everyone_when_channel_members_are_unknown():
+    sdp = make_mention_process([{'ok': False, 'error': 'missing_scope'}])
+
+    sdp.mention_users_and_dm_non_members(['alice', 'bob'], 'rolling back', 'dm: rolling back')
+
+    thread_messages, dm_channels = get_posts(sdp)
+    assert thread_messages == ['<@U1>, <@U2>: rolling back']
+    assert dm_channels == ['@alice', '@bob']
+
+
 def test_truncate_blocks_text():
     blocks = [{'type': 'section', 'text': {'type': 'mrkdwn', 'text': 'A' * 5000}}]
     truncated = slack.truncate_blocks_text(blocks)

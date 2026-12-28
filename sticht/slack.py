@@ -17,8 +17,12 @@ import json
 import logging
 import socket
 import traceback
+from typing import Collection
+from typing import Dict
 from typing import List
 from typing import Optional
+from typing import Set
+from typing import Union
 
 import requests
 import transitions
@@ -177,6 +181,9 @@ class SlackBlock(TypedDict, total=False):
 
 class SlackDeploymentProcess(DeploymentProcess, abc.ABC):
     default_slack_channel: Optional[str] = None
+    # Set this to look up Slack users by email (<username>@<domain>), which mention_users_and_dm_non_members
+    # needs in order to tell whether a user is in the deployment's channel.
+    slack_user_email_domain: Optional[str] = None
 
     def __init__(self) -> None:
         super().__init__()
@@ -390,6 +397,61 @@ class SlackDeploymentProcess(DeploymentProcess, abc.ABC):
         )
         if resp.get('ok') is not True:
             log.warning(f"Could not DM {username}: {resp.get('error')}")
+
+    def get_slack_user_id(self, username: str) -> Optional[str]:
+        """Slack user ID for a username, or None if it can't be found."""
+        if not self.slack_user_email_domain:
+            return None
+        resp = self.slack_api_call(
+            'users.lookupByEmail', email=f'{username}@{self.slack_user_email_domain}',
+        )
+        if resp.get('ok') is not True:
+            log.debug(f"Could not look up Slack user {username}: {resp.get('error')}")
+            return None
+        return resp.get('user', {}).get('id')
+
+    def get_slack_channel_member_ids(self) -> Optional[Set[str]]:
+        """User IDs of the deployment channel's members, or None if they can't be fetched."""
+        if not self.slack_channel_id:
+            return None
+        members: Set[str] = set()
+        cursor: Optional[str] = None
+        while True:
+            kwargs: Dict[str, Union[str, int]] = {'channel': self.slack_channel_id, 'limit': 1000}
+            if cursor:
+                kwargs['cursor'] = cursor
+            resp = self.slack_api_call('conversations.members', **kwargs)
+            if resp.get('ok') is not True:
+                log.warning(f"Could not list members of {self.slack_channel}: {resp.get('error')}")
+                return None
+            members.update(resp.get('members', []))
+            cursor = resp.get('response_metadata', {}).get('next_cursor')
+            if not cursor:
+                return members
+
+    def mention_users_and_dm_non_members(self, usernames: Collection[str], message: str, dm_message: str) -> None:
+        """Mention users in the deployment thread, and also DM those who aren't in its channel (since Slack won't
+        notify them about the mention).
+
+        Anyone whose membership can't be confirmed (e.g. a failed lookup) is DM'd so that they still hear about it.
+        """
+        unique_usernames = sorted(set(usernames))
+        if not unique_usernames:
+            return
+        # empty if the members can't be fetched, so that everyone is DM'd instead
+        channel_members = self.get_slack_channel_member_ids() or set()
+        mentions = []
+        dm_usernames = []
+        for username in unique_usernames:
+            user_id = self.get_slack_user_id(username)
+            # without a Slack ID we can't mention them, so just name them (they'll be DM'd below)
+            mentions.append(f'<@{user_id}>' if user_id is not None else username)
+            if user_id is None or user_id not in channel_members:
+                dm_usernames.append(username)
+
+        self.update_slack_thread(f"{', '.join(mentions)}: {message}")
+        for username in dm_usernames:
+            self.send_dm(username, dm_message)
 
     def send_initial_slack_message(self):
         if self.slack_client is None:
